@@ -1,3 +1,8 @@
+## 0.1.1
+
+- Preserve multiline string literals (`` `...` ``, `"""..."""`, `'''...'''`) and multiline block comments (`/* ... */`) when auto-detecting blocks or aligning selections starting inside continuation lines.
+- Add public-command regression tests for cursors and selections inside multiline template literals.
+
 ## 0.1.0
 
 - Initial release of Smart Align for OpenIDEA.

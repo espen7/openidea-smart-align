@@ -15,8 +15,9 @@
 //! Core vertical code alignment engine.
 //!
 //! Ported from and inspired by [`ttyniwa/intellij-smart-align`](https://github.com/ttyniwa/intellij-smart-align)
-//! (Apache-2.0), adapted for OpenIDEA's UTF-16 editor coordinates and
-//! multi-selection [`TextEdit`] model.
+//! (Apache-2.0), adapted for OpenIDEA's UTF-16 editor coordinates,
+//! document-wide multiline lexical state tracking, and multi-selection
+//! [`TextEdit`] generation.
 
 pub mod align_info;
 pub mod lexer;
@@ -28,12 +29,18 @@ use std::collections::HashSet;
 use openidea_plugin::{Position, Range, TextEdit};
 
 use align_info::AlignConfig;
-use lexer::Lexer;
+use lexer::{LexState, Lexer};
 use line::Line;
 use token::TokenType;
 
 /// Computes non-overlapping, minimal [`TextEdit`]s for the current editor
 /// `selections`.
+///
+/// Lexical state for multiline string literals (`` `...` ``, `"""..."""`,
+/// `'''...'''`) and multiline block comments (`/* ... */`) is tracked from the
+/// beginning of `text` so that continuation lines are never mistaken for code,
+/// whether triggered by a cursor inside a literal or an explicit selection
+/// starting mid-literal.
 ///
 /// - Each **empty selection (cursor)** triggers automatic block detection
 ///   around `selection.start.line` to find contiguous lines sharing common
@@ -52,13 +59,14 @@ pub fn compute_block_edits(text: &str, selections: &[Range]) -> Vec<TextEdit> {
 
     let lexer = Lexer::default_rules();
     let config = AlignConfig::default_rules();
+    let lines = tokenize_document_lines(&raw_lines, &lexer);
     let last_line_idx = raw_lines.len() - 1;
 
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for sel in selections {
         if sel.start == sel.end {
             let anchor = (sel.start.line as usize).min(last_line_idx);
-            if let Some(block) = detect_block_bounds(&raw_lines, anchor, &lexer, &config) {
+            if let Some(block) = detect_block_bounds(&lines, anchor, &config) {
                 ranges.push(block);
             }
         } else {
@@ -75,11 +83,7 @@ pub fn compute_block_edits(text: &str, selections: &[Range]) -> Vec<TextEdit> {
     let mut edits = Vec::new();
 
     for (start, end) in merged {
-        let lines: Vec<Line> = raw_lines[start..=end]
-            .iter()
-            .map(|raw| Line::new(lexer.tokenize(raw)))
-            .collect();
-        let aligned_lines = align_block(lines, &config);
+        let aligned_lines = align_block(lines[start..=end].to_vec(), &config);
         let original = raw_lines[start..=end].join(line_sep);
         let formatted = aligned_lines.join(line_sep);
         if formatted != original {
@@ -109,11 +113,12 @@ pub fn align_around_cursor(text: &str, anchor: usize) -> String {
 
     let lexer = Lexer::default_rules();
     let config = AlignConfig::default_rules();
-    let Some((start, end)) = detect_block_bounds(&raw_lines, anchor, &lexer, &config) else {
+    let lines = tokenize_document_lines(&raw_lines, &lexer);
+    let Some((start, end)) = detect_block_bounds(&lines, anchor, &config) else {
         return text.to_owned();
     };
 
-    replace_range_in_text(&raw_lines, start, end, line_sep, &lexer, &config)
+    replace_range_in_text(&raw_lines, &lines, start, end, line_sep, &config)
 }
 
 /// Aligns the inclusive line range `start..=end` and returns the full updated
@@ -126,22 +131,30 @@ pub fn align_range(text: &str, start: usize, end: usize) -> String {
 
     let lexer = Lexer::default_rules();
     let config = AlignConfig::default_rules();
-    replace_range_in_text(&raw_lines, start, end, line_sep, &lexer, &config)
+    let lines = tokenize_document_lines(&raw_lines, &lexer);
+    replace_range_in_text(&raw_lines, &lines, start, end, line_sep, &config)
+}
+
+fn tokenize_document_lines(raw_lines: &[&str], lexer: &Lexer) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    let mut state = LexState::Normal;
+    for raw in raw_lines {
+        let (tokens, next_state) = lexer.tokenize_with_state(raw, state);
+        lines.push(Line::new(tokens));
+        state = next_state;
+    }
+    lines
 }
 
 fn replace_range_in_text(
     raw_lines: &[&str],
+    lines: &[Line],
     start: usize,
     end: usize,
     line_sep: &str,
-    lexer: &Lexer,
     config: &AlignConfig,
 ) -> String {
-    let lines: Vec<Line> = raw_lines[start..=end]
-        .iter()
-        .map(|raw| Line::new(lexer.tokenize(raw)))
-        .collect();
-    let formatted = align_block(lines, config);
+    let formatted = align_block(lines[start..=end].to_vec(), config);
 
     let mut out = Vec::with_capacity(raw_lines.len());
     out.extend(raw_lines[..start].iter().map(|s| (*s).to_owned()));
@@ -150,25 +163,18 @@ fn replace_range_in_text(
     out.join(line_sep)
 }
 
-fn detect_block_bounds(
-    raw_lines: &[&str],
-    anchor: usize,
-    lexer: &Lexer,
-    config: &AlignConfig,
-) -> Option<(usize, usize)> {
+fn detect_block_bounds(lines: &[Line], anchor: usize, config: &AlignConfig) -> Option<(usize, usize)> {
     let code_types = config.code_token_types();
     let all_types = config.all_token_types();
 
-    let anchor_line = Line::new(lexer.tokenize(raw_lines[anchor]));
-    let mut common_tokens: HashSet<TokenType> = anchor_line.intersect(&code_types);
+    let mut common_tokens: HashSet<TokenType> = lines[anchor].intersect(&code_types);
     if common_tokens.is_empty() {
         return None;
     }
 
     let mut start = anchor;
     for i in (0..anchor).rev() {
-        let line = Line::new(lexer.tokenize(raw_lines[i]));
-        let line_tokens = line.intersect(&all_types);
+        let line_tokens = lines[i].intersect(&all_types);
         let shared: HashSet<TokenType> = common_tokens.intersection(&line_tokens).copied().collect();
         if shared.is_empty() {
             break;
@@ -178,8 +184,7 @@ fn detect_block_bounds(
     }
 
     let mut end = anchor;
-    for (i, raw) in raw_lines.iter().enumerate().skip(anchor + 1) {
-        let line = Line::new(lexer.tokenize(raw));
+    for (i, line) in lines.iter().enumerate().skip(anchor + 1) {
         let line_tokens = line.intersect(&all_types);
         let shared: HashSet<TokenType> = common_tokens.intersection(&line_tokens).copied().collect();
         if shared.is_empty() {
@@ -209,7 +214,6 @@ fn align_block(mut lines: Vec<Line>, config: &AlignConfig) -> Vec<String> {
     }
 
     let mut result_lines = vec![String::new(); count];
-    // Tracks the index of the last consumed token on each line (`None` = before index 0).
     let mut next_token_start = vec![0usize; count];
     let mut completed = vec![false; count];
 
@@ -478,6 +482,33 @@ listOf(
     }
 
     #[test]
+    fn preserves_multiline_template_triple_quoted_strings_and_block_comments() {
+        let ts = "\
+const template = `
+  a = 1
+  longer = 2
+`;";
+        assert_not_aligned(ts, 1);
+        assert_eq!(align_range(ts, 1, 2), ts);
+
+        let py = "\
+sql = \"\"\"
+  key = 1
+  longer_key = 2
+\"\"\"";
+        assert_not_aligned(py, 1);
+        assert_eq!(align_range(py, 1, 2), py);
+
+        let comment = "\
+/*
+  a = 1;
+  longer = 2;
+*/";
+        assert_not_aligned(comment, 1);
+        assert_eq!(align_range(comment, 1, 2), comment);
+    }
+
+    #[test]
     fn aligns_eol_comments_and_ignores_comment_only_lines() {
         let input = "\
 // @formatter:off
@@ -536,7 +567,10 @@ noalign = 1;";
         assert_eq!(edits.len(), 1);
         assert_eq!(
             edits[0].range,
-            Range::new(Position::new(0, 0), Position::new(1, "let longer = 1;".encode_utf16().count() as u32))
+            Range::new(
+                Position::new(0, 0),
+                Position::new(1, "let longer = 1;".encode_utf16().count() as u32),
+            )
         );
         assert_eq!(edits[0].text, "let a      = \"😀\";\r\nlet longer = 1;");
     }

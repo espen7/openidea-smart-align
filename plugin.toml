@@ -1,6 +1,6 @@
 id = "espen7.smart-align"
 name = "Smart Align"
-version = "0.1.0"
+version = "0.1.1"
 description = "Vertical code alignment around assignments, colons, commas, and trailing comments — auto-detects blocks around your cursor."
 description-file = "description.md"
 authors = ["espen7"]

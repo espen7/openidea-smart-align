@@ -145,4 +145,92 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, Error::Denied("editor.write".into()));
     }
+
+    #[test]
+    fn align_command_preserves_multiline_template_with_cursor_inside() {
+        let host = MockHost::install();
+        let source = "\
+const before = 1;
+const beforeLong = 2;
+
+const template = `
+  a = 1
+  longer = 2
+`;";
+        // Caret on `  a = 1` inside the template literal, plus a control cursor on `before`.
+        host.open_editor(
+            "/project/template.ts",
+            "typescript",
+            source,
+            &[(4, 4, 4, 4), (0, 0, 0, 0)],
+        );
+
+        SmartAlign
+            .run_command("align", &host.invocation(), None)
+            .unwrap();
+
+        assert_eq!(
+            host.editor_text(),
+            "\
+const before     = 1;
+const beforeLong = 2;
+
+const template = `
+  a = 1
+  longer = 2
+`;"
+        );
+    }
+
+    #[test]
+    fn align_command_preserves_multiline_template_when_selection_starts_in_continuation() {
+        let host = MockHost::install();
+        let source = "\
+const template = `
+  a = 1
+  longer = 2
+`;
+const after = 3;
+const longerAfter = 4;";
+        // Explicit selection starting in the template continuation (`  a = 1`) through ordinary code.
+        host.open_editor(
+            "/project/template_sel.ts",
+            "typescript",
+            source,
+            &[(1, 2, 5, 22)],
+        );
+
+        SmartAlign
+            .run_command("align", &host.invocation(), None)
+            .unwrap();
+
+        assert_eq!(
+            host.editor_text(),
+            "\
+const template = `
+  a = 1
+  longer = 2
+`;
+const after       = 3;
+const longerAfter = 4;"
+        );
+    }
+
+    #[test]
+    fn align_command_preserves_multiline_template_with_only_caret_inside() {
+        let host = MockHost::install();
+        let source = "\
+const template = `
+  a = 1
+  longer = 2
+`;";
+        host.open_editor("/project/only_template.ts", "typescript", source, &[(1, 2, 1, 2)]);
+
+        SmartAlign
+            .run_command("align", &host.invocation(), None)
+            .unwrap();
+
+        assert_eq!(host.editor_text(), source);
+        assert_eq!(host.editor_version(), 1, "no edit emitted inside literal");
+    }
 }
