@@ -14,10 +14,10 @@
 
 //! Core vertical code alignment engine.
 //!
-//! Ported from and inspired by [`ttyniwa/intellij-smart-align`](https://github.com/ttyniwa/intellij-smart-align)
-//! (Apache-2.0), adapted for OpenIDEA's UTF-16 editor coordinates,
-//! document-wide multiline lexical state tracking, and multi-selection
-//! [`TextEdit`] generation.
+//! Adapted for OpenIDEA's UTF-16 editor coordinates, document-wide multiline
+//! lexical state tracking, structural bracket/generic depth awareness,
+//! same-type column alignment, East Asian display width calculation, and
+//! multi-selection [`TextEdit`] generation.
 
 pub mod align_info;
 pub mod lexer;
@@ -37,14 +37,16 @@ use token::TokenType;
 /// `selections`.
 ///
 /// Lexical state for multiline string literals (`` `...` ``, `"""..."""`,
-/// `'''...'''`) and multiline block comments (`/* ... */`) is tracked from the
-/// beginning of `text` so that continuation lines are never mistaken for code,
-/// whether triggered by a cursor inside a literal or an explicit selection
-/// starting mid-literal.
+/// `'''...'''`) and multiline block comments (`/* ... */`), as well as bracket
+/// nesting depth, is tracked from the beginning of `text` so that:
+/// - continuation lines inside literals/comments are never mistaken for code,
+///   even when a selection starts mid-literal;
+/// - nested commas inside generics (`<...>`) or brackets (`(...)`, `[...]`)
+///   are skipped when outer assignments/colons/fat-arrows are present.
 ///
 /// - Each **empty selection (cursor)** triggers automatic block detection
-///   around `selection.start.line` to find contiguous lines sharing common
-///   alignable delimiters.
+///   around `selection.start.line` to find contiguous lines at the same
+///   structural scope sharing common alignable delimiters.
 /// - Each **non-empty selection** aligns the selected line span directly,
 ///   excluding the trailing line if `selection.end.character == 0` and
 ///   `selection.end.line > selection.start.line`.
@@ -62,12 +64,14 @@ pub fn compute_block_edits(text: &str, selections: &[Range]) -> Vec<TextEdit> {
     let lines = tokenize_document_lines(&raw_lines, &lexer);
     let last_line_idx = raw_lines.len() - 1;
 
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut auto_blocks: Vec<(usize, usize, Option<HashSet<TokenType>>)> = Vec::new();
+    let mut manual_blocks: Vec<(usize, usize, Option<HashSet<TokenType>>)> = Vec::new();
+
     for sel in selections {
         if sel.start == sel.end {
             let anchor = (sel.start.line as usize).min(last_line_idx);
-            if let Some(block) = detect_block_bounds(&lines, anchor, &config) {
-                ranges.push(block);
+            if let Some((start, end, kinds)) = detect_block_bounds(&lines, anchor, &config) {
+                auto_blocks.push((start, end, Some(kinds)));
             }
         } else {
             let start = (sel.start.line as usize).min(last_line_idx);
@@ -75,15 +79,17 @@ pub fn compute_block_edits(text: &str, selections: &[Range]) -> Vec<TextEdit> {
             if sel.end.character == 0 && end > start {
                 end -= 1;
             }
-            ranges.push((start, end));
+            manual_blocks.push((start, end, None));
         }
     }
 
-    let merged = merge_line_ranges(ranges);
+    let mut all_blocks = auto_blocks;
+    all_blocks.extend(manual_blocks);
+    let merged = merge_blocks(all_blocks);
     let mut edits = Vec::new();
 
-    for (start, end) in merged {
-        let aligned_lines = align_block(lines[start..=end].to_vec(), &config);
+    for (start, end, allowed_kinds) in merged {
+        let aligned_lines = align_block(lines[start..=end].to_vec(), allowed_kinds, &config);
         let original = raw_lines[start..=end].join(line_sep);
         let formatted = aligned_lines.join(line_sep);
         if formatted != original {
@@ -114,11 +120,11 @@ pub fn align_around_cursor(text: &str, anchor: usize) -> String {
     let lexer = Lexer::default_rules();
     let config = AlignConfig::default_rules();
     let lines = tokenize_document_lines(&raw_lines, &lexer);
-    let Some((start, end)) = detect_block_bounds(&lines, anchor, &config) else {
+    let Some((start, end, kinds)) = detect_block_bounds(&lines, anchor, &config) else {
         return text.to_owned();
     };
 
-    replace_range_in_text(&raw_lines, &lines, start, end, line_sep, &config)
+    replace_range_in_text(&raw_lines, &lines, start, end, Some(kinds), line_sep, &config)
 }
 
 /// Aligns the inclusive line range `start..=end` and returns the full updated
@@ -132,17 +138,22 @@ pub fn align_range(text: &str, start: usize, end: usize) -> String {
     let lexer = Lexer::default_rules();
     let config = AlignConfig::default_rules();
     let lines = tokenize_document_lines(&raw_lines, &lexer);
-    replace_range_in_text(&raw_lines, &lines, start, end, line_sep, &config)
+    replace_range_in_text(&raw_lines, &lines, start, end, None, line_sep, &config)
 }
 
 fn tokenize_document_lines(raw_lines: &[&str], lexer: &Lexer) -> Vec<Line> {
     let mut lines = Vec::with_capacity(raw_lines.len());
-    let mut state = LexState::Normal;
+    let mut lex_state = LexState::Normal;
+    let mut bracket_depth = 0usize;
+
     for raw in raw_lines {
-        let (tokens, next_state) = lexer.tokenize_with_state(raw, state);
-        lines.push(Line::new(tokens));
-        state = next_state;
+        let (tokens, next_state) = lexer.tokenize_with_state(raw, lex_state);
+        let (line, next_depth) = Line::from_tokens_with_depth(tokens, bracket_depth);
+        lines.push(line);
+        lex_state = next_state;
+        bracket_depth = next_depth;
     }
+
     lines
 }
 
@@ -151,10 +162,11 @@ fn replace_range_in_text(
     lines: &[Line],
     start: usize,
     end: usize,
+    allowed_kinds: Option<HashSet<TokenType>>,
     line_sep: &str,
     config: &AlignConfig,
 ) -> String {
-    let formatted = align_block(lines[start..=end].to_vec(), config);
+    let formatted = align_block(lines[start..=end].to_vec(), allowed_kinds, config);
 
     let mut out = Vec::with_capacity(raw_lines.len());
     out.extend(raw_lines[..start].iter().map(|s| (*s).to_owned()));
@@ -163,18 +175,22 @@ fn replace_range_in_text(
     out.join(line_sep)
 }
 
-fn detect_block_bounds(lines: &[Line], anchor: usize, config: &AlignConfig) -> Option<(usize, usize)> {
-    let code_types = config.code_token_types();
-    let all_types = config.all_token_types();
-
-    let mut common_tokens: HashSet<TokenType> = lines[anchor].intersect(&code_types);
+fn detect_block_bounds(
+    lines: &[Line],
+    anchor: usize,
+    config: &AlignConfig,
+) -> Option<(usize, usize, HashSet<TokenType>)> {
+    let (mut common_tokens, anchor_depth, anchor_has_primary) = lines[anchor].structural_profile(config);
     if common_tokens.is_empty() {
         return None;
     }
 
     let mut start = anchor;
     for i in (0..anchor).rev() {
-        let line_tokens = lines[i].intersect(&all_types);
+        let (line_tokens, line_depth, line_has_primary) = lines[i].structural_profile(config);
+        if line_has_primary != anchor_has_primary || line_depth != anchor_depth {
+            break;
+        }
         let shared: HashSet<TokenType> = common_tokens.intersection(&line_tokens).copied().collect();
         if shared.is_empty() {
             break;
@@ -185,7 +201,10 @@ fn detect_block_bounds(lines: &[Line], anchor: usize, config: &AlignConfig) -> O
 
     let mut end = anchor;
     for (i, line) in lines.iter().enumerate().skip(anchor + 1) {
-        let line_tokens = line.intersect(&all_types);
+        let (line_tokens, line_depth, line_has_primary) = line.structural_profile(config);
+        if line_has_primary != anchor_has_primary || line_depth != anchor_depth {
+            break;
+        }
         let shared: HashSet<TokenType> = common_tokens.intersection(&line_tokens).copied().collect();
         if shared.is_empty() {
             break;
@@ -194,22 +213,45 @@ fn detect_block_bounds(lines: &[Line], anchor: usize, config: &AlignConfig) -> O
         end = i;
     }
 
-    Some((start, end))
+    Some((start, end, common_tokens))
 }
 
-fn align_block(mut lines: Vec<Line>, config: &AlignConfig) -> Vec<String> {
+fn align_block(
+    mut lines: Vec<Line>,
+    allowed_code_kinds: Option<HashSet<TokenType>>,
+    config: &AlignConfig,
+) -> Vec<String> {
     let count = lines.len();
-    let all_types = config.all_token_types();
-    let code_types = config.code_token_types();
+    let effective_allowed: HashSet<TokenType> = match allowed_code_kinds {
+        Some(kinds) => kinds,
+        None => {
+            let mut common: Option<HashSet<TokenType>> = None;
+            for line in &lines {
+                let (kinds, _, _) = line.structural_profile(config);
+                if kinds.is_empty() {
+                    continue;
+                }
+                common = Some(match common {
+                    None => kinds,
+                    Some(prev) => prev.intersection(&kinds).copied().collect(),
+                });
+            }
+            match common {
+                Some(c) if !c.is_empty() => c,
+                _ => config.code_token_types().into_iter().collect(),
+            }
+        }
+    };
 
-    let ignorable: Vec<bool> = lines
-        .iter()
-        .map(|line| !line.contains_any(&code_types))
-        .collect();
+    for line in &mut lines {
+        line.mark_alignable(&effective_allowed, config);
+    }
+
+    let ignorable: Vec<bool> = lines.iter().map(|line| !line.has_alignable_code()).collect();
 
     for (i, line) in lines.iter_mut().enumerate() {
         if !ignorable[i] {
-            line.trim_around(&all_types);
+            line.trim_around_alignable();
         }
     }
 
@@ -218,45 +260,76 @@ fn align_block(mut lines: Vec<Line>, config: &AlignConfig) -> Vec<String> {
     let mut completed = vec![false; count];
 
     loop {
-        let mut did_process = false;
-
+        // First flush any active line that has no remaining alignable code tokens
+        // (or has reached its trailing end-of-line comment).
+        let mut candidate_kinds: Vec<(usize, TokenType)> = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             if ignorable[i] || completed[i] {
                 continue;
             }
-            if let Some(align_idx) = line.index_of(&all_types, next_token_start[i]) {
-                result_lines[i].push_str(&line.raw_text_between(next_token_start[i], align_idx));
-                if line.tokens[align_idx].kind == TokenType::EndOfLineComment {
+            match line.next_alignable_from(next_token_start[i]) {
+                Some(idx) if line.tokens[idx].kind == TokenType::EndOfLineComment => {
+                    result_lines[i].push_str(&line.raw_text_between(next_token_start[i], idx));
+                    next_token_start[i] = idx;
                     completed[i] = true;
                 }
-                next_token_start[i] = align_idx;
-            } else {
-                result_lines[i].push_str(&line.raw_text_between(next_token_start[i], line.tokens.len()));
-                completed[i] = true;
-                next_token_start[i] = line.tokens.len();
+                Some(idx) => {
+                    candidate_kinds.push((i, line.tokens[idx].kind));
+                }
+                None => {
+                    result_lines[i]
+                        .push_str(&line.raw_text_between(next_token_start[i], line.tokens.len()));
+                    next_token_start[i] = line.tokens.len();
+                    completed[i] = true;
+                }
             }
         }
 
-        let furthest_width = (0..count)
-            .filter(|&i| !ignorable[i])
-            .map(|i| display_width(&result_lines[i]))
-            .max()
-            .unwrap_or(0);
+        let Some(col_kind) = select_column_kind(&candidate_kinds) else {
+            break;
+        };
 
-        let longest_op_width = lines
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !ignorable[*i] && !completed[*i])
-            .filter_map(|(i, line)| line.tokens.get(next_token_start[i]))
-            .map(|t| display_width(&t.text))
-            .max()
-            .unwrap_or(0);
-
-        for (i, line) in lines.iter().enumerate() {
-            if ignorable[i] || completed[i] {
+        let mut participating = Vec::with_capacity(candidate_kinds.len());
+        for &(i, kind) in &candidate_kinds {
+            if kind != col_kind {
                 continue;
             }
+            let line = &lines[i];
+            let align_idx = line
+                .next_alignable_from(next_token_start[i])
+                .expect("candidate index must exist");
+            result_lines[i].push_str(&line.raw_text_between(next_token_start[i], align_idx));
+            next_token_start[i] = align_idx;
+            participating.push(i);
+        }
 
+        // Preserve existing behaviour when all non-ignorable lines are homogeneous
+        // (e.g. an already-completed line still contributes to furthest column width
+        // when another line has extra same-type delimiters), while restricting to
+        // participating lines if the block mixes heterogeneous delimiter types.
+        let heterogeneous = candidate_kinds.iter().any(|&(_, k)| k != col_kind);
+        let furthest_width = if heterogeneous {
+            participating
+                .iter()
+                .map(|&i| display_width(&result_lines[i]))
+                .max()
+                .unwrap_or(0)
+        } else {
+            (0..count)
+                .filter(|&i| !ignorable[i])
+                .map(|i| display_width(&result_lines[i]))
+                .max()
+                .unwrap_or(0)
+        };
+
+        let longest_op_width = participating
+            .iter()
+            .map(|&i| display_width(&lines[i].tokens[next_token_start[i]].text))
+            .max()
+            .unwrap_or(0);
+
+        for &i in &participating {
+            let line = &lines[i];
             let cur_idx = next_token_start[i];
             let current = &line.tokens[cur_idx];
             let next_tok = line.tokens.get(cur_idx + 1);
@@ -281,11 +354,6 @@ fn align_block(mut lines: Vec<Line>, config: &AlignConfig) -> Vec<String> {
             }
 
             next_token_start[i] = cur_idx + 1;
-            did_process = true;
-        }
-
-        if !did_process {
-            break;
         }
     }
 
@@ -320,8 +388,66 @@ fn align_block(mut lines: Vec<Line>, config: &AlignConfig) -> Vec<String> {
     result_lines
 }
 
-fn display_width(s: &str) -> usize {
-    s.chars().count()
+fn select_column_kind(candidates: &[(usize, TokenType)]) -> Option<TokenType> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let priority = |k: TokenType| match k {
+        TokenType::Assign => 0,
+        TokenType::FatArrow => 1,
+        TokenType::Colon => 2,
+        TokenType::Comma => 3,
+        _ => 4,
+    };
+    candidates
+        .iter()
+        .map(|&(_, k)| k)
+        .min_by_key(|&k| priority(k))
+}
+
+/// Computes visual column width treating East Asian wide / CJK / emoji
+/// characters as 2 columns and combining marks as 0 columns.
+pub(crate) fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200D
+            | 0x2060
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2300..=0x23FF
+            | 0x2600..=0x27BF
+            | 0x2E80..=0x303F
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6B
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFF
+    ) {
+        return 2;
+    }
+    1
 }
 
 fn push_spaces(buf: &mut String, count: usize) {
@@ -348,22 +474,32 @@ fn split_lines_with_sep(text: &str) -> (Vec<&str>, &str) {
     }
 }
 
-fn merge_line_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    if ranges.is_empty() {
-        return ranges;
+fn merge_blocks(
+    mut blocks: Vec<(usize, usize, Option<HashSet<TokenType>>)>,
+) -> Vec<(usize, usize, Option<HashSet<TokenType>>)> {
+    if blocks.is_empty() {
+        return blocks;
     }
-    ranges.sort_unstable();
-    let mut merged = Vec::with_capacity(ranges.len());
-    let mut current = ranges[0];
-    for &(start, end) in &ranges[1..] {
-        if start <= current.1 {
-            current.1 = current.1.max(end);
+    blocks.sort_by_key(|b| (b.0, b.1));
+    let mut merged: Vec<(usize, usize, Option<HashSet<TokenType>>)> =
+        Vec::with_capacity(blocks.len());
+
+    for (start, end, kinds) in blocks {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+            last.2 = match (&last.2, kinds) {
+                (Some(a), Some(b)) => {
+                    let inter: HashSet<TokenType> = a.intersection(&b).copied().collect();
+                    (!inter.is_empty()).then_some(inter)
+                }
+                _ => None,
+            };
         } else {
-            merged.push(current);
-            current = (start, end);
+            merged.push((start, end, kinds));
         }
     }
-    merged.push(current);
     merged
 }
 
@@ -377,6 +513,40 @@ mod tests {
 
     fn assert_not_aligned(input: &str, line: usize) {
         assert_eq!(align_around_cursor(input, line), input);
+    }
+
+    #[test]
+    fn aligns_only_same_bracket_structure_lines() {
+        let input = "\
+var index = 0;
+j = 1;
+for (i=1; i<100; i++) {";
+        let expected = "\
+var index = 0;
+j         = 1;
+for (i=1; i<100; i++) {";
+        assert_align_eq(input, 0, expected);
+    }
+
+    #[test]
+    fn assignment_takes_precedence_over_left_hand_comma() {
+        let input = "var index = 0;\ni, j = 1;";
+        let expected = "var index = 0;\ni, j      = 1;";
+        assert_align_eq(input, 0, expected);
+    }
+
+    #[test]
+    fn aligns_outer_colon_and_assignment_without_splitting_nested_generics() {
+        let input = concat!(
+            "    private val components: MutableList<HeroComponentData> = mutableListOf()\n",
+            "    private val attributesCache: MutableMap<Boolean, Map<Int, Int>> = HashMap(2)",
+        );
+        let expected = concat!(
+            "    private val components     : MutableList<HeroComponentData>     = mutableListOf()\n",
+            "    private val attributesCache: MutableMap<Boolean, Map<Int, Int>> = HashMap(2)",
+        );
+        assert_align_eq(input, 0, expected);
+        assert_eq!(align_range(input, 0, 1), expected);
     }
 
     #[test]
@@ -436,15 +606,32 @@ listOf(
 
     #[test]
     fn aligns_all_assignment_operators_and_multiple_delimiters() {
-        for op in ["=", "+=", "-=", "*=", "/="] {
+        for op in ["=", ":=", "+=", "-=", "*=", "/="] {
             let input = format!("var index{op}0;\nj {op}1;");
             let expected = format!("var index {op} 0;\nj         {op} 1;");
             assert_align_eq(&input, 0, &expected);
         }
 
+        let mixed_walrus = "a = 1\nlonger := 2";
+        let expected_walrus = "a       = 1\nlonger := 2";
+        assert_align_eq(mixed_walrus, 0, expected_walrus);
+
         let multi_in = "var index = 123 += 123;\nj = 1=1234;";
         let multi_exp = "var index = 123 += 123;\nj         = 1    = 1234;";
         assert_align_eq(multi_in, 0, multi_exp);
+    }
+
+    #[test]
+    fn aligns_fat_arrows_while_preserving_block_lambdas() {
+        let php = "'host' => 'localhost',\n'timeout' => 30,";
+        let php_exp = "'host'    => 'localhost',\n'timeout' => 30,";
+        assert_align_eq(php, 0, php_exp);
+
+        let rust_match = "Some(x) => handle(x),\nNone => fallback(),";
+        let rust_exp = "Some(x) => handle(x),\nNone    => fallback(),";
+        assert_align_eq(rust_match, 0, rust_exp);
+
+        assert_not_aligned("  some.then((response)=>{\n    let data = response.data;", 0);
     }
 
     #[test]
@@ -459,13 +646,19 @@ listOf(
     }
 
     #[test]
+    fn aligns_cjk_wide_characters_by_visual_column_width() {
+        let input = "\"姓名\": \"张三\",\n\"age\": 18,";
+        let expected = "\"姓名\": \"张三\",\n\"age\" : 18,";
+        assert_align_eq(input, 0, expected);
+    }
+
+    #[test]
     fn ignores_non_alignable_lines_and_comparators() {
         assert_not_aligned("(0;i<1;++i){", 0);
         assert_not_aligned(
             ".dev-summary.tile::hover .dev-cover-image {}\n.live-summary.tile::hover .dev-cover-image {\n}",
             0,
         );
-        assert_not_aligned("  some.then((response)=>{\n    let data = response.data;", 0);
         assert_not_aligned("  some.then((response)->{\n    let data = response.data;", 0);
         assert_not_aligned("switch (true) {\n  case false:\n    return null;\n}", 1);
         assert_not_aligned("if (a == 1) {\n  let b = 2;", 0);
@@ -509,7 +702,7 @@ sql = \"\"\"
     }
 
     #[test]
-    fn aligns_eol_comments_and_ignores_comment_only_lines() {
+    fn aligns_eol_comments_across_languages() {
         let input = "\
 // @formatter:off
 var index = 0; // comment1
@@ -525,13 +718,18 @@ j         = 1000; // comment2
         let with_plain = "var index = 0; // comment1\nj = 1000; // comment2\nk = 10;";
         let exp_plain = "var index = 0;    // comment1\nj         = 1000; // comment2\nk         = 10;";
         assert_align_eq(with_plain, 1, exp_plain);
-    }
 
-    #[test]
-    fn aligns_hash_comments_in_python_and_toml() {
-        let input = "host = \"localhost\" # db host\nport = 5432 # db port";
-        let expected = "host = \"localhost\" # db host\nport = 5432        # db port";
-        assert_align_eq(input, 0, expected);
+        let hash_in = "host = \"localhost\" # db host\nport = 5432 # db port";
+        let hash_exp = "host = \"localhost\" # db host\nport = 5432        # db port";
+        assert_align_eq(hash_in, 0, hash_exp);
+
+        let lua_in = "local a = 1 -- short\nlocal longer = 200 -- second";
+        let lua_exp = "local a      = 1   -- short\nlocal longer = 200 -- second";
+        assert_align_eq(lua_in, 0, lua_exp);
+
+        let css_in = "--primary-color: #fff;\n--bg: #000;";
+        let css_exp = "--primary-color: #fff;\n--bg           : #000;";
+        assert_align_eq(css_in, 0, css_exp);
     }
 
     #[test]

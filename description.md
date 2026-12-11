@@ -1,13 +1,15 @@
 # Smart Align
 
-Smart vertical code alignment for OpenIDEA, inspired by `intellij-smart-align` and Better Align.
+Smart vertical code alignment for OpenIDEA.
 
 ## Features
 
-- **Align around cursor**: Place your cursor on any line of an assignment, key-value, or argument block — Smart Align automatically detects contiguous lines sharing the same delimiter types and aligns them vertically.
+- **Align around cursor**: Place your cursor on any line of an assignment, key-value, match-arm, or argument block — Smart Align automatically detects contiguous lines at the same structural scope and aligns them vertically.
 - **Align selected text**: Select one or more ranges to align only the chosen lines in a single undoable step.
-- **Literal & comparator aware**: Ignores delimiters inside string literals (`'...'`, `"..."`, `` `...` ``), block comments (`/* ... */`), and comparators/operators (`==`, `!=`, `=>`, `=<`, `>=`, `<=`, `->`, `::`).
-- **Trailing comments**: Aligns trailing `//` and `#` comments into one column while leaving comment-only lines untouched.
+- **Scope & type aware**: Ignores commas nested inside generics (`<...>`) or brackets (`(...)`, `[...]`) when outer assignments or colons are present, and keeps different delimiter kinds aligned within their own columns.
+- **Broad language support**: Aligns assignments (`=`, `:=`, `+=`, `-=`, `*=`, `/=`), colons (`:`), fat arrows (`=>`), commas (`,`), and trailing comments (`//`, `#`, `--`) across Rust, TypeScript/JavaScript, Go, Python, Kotlin, Java, PHP, SQL, Lua, JSON, YAML, and TOML.
+- **Literal & comparator aware**: Preserves single-line and multiline string literals (`'...'`, `"..."`, `` `...` ``, `"""..."""`, `'''...'''`), block comments (`/* ... */`), and comparators/block lambdas (`==`, `!=`, `=<`, `>=`, `<=`, `->`, `::`, `=> {`).
+- **Wide-character alignment**: Accounts for East Asian / CJK full-width character display columns alongside UTF-16 editor edit ranges.
 
 ## Example
 

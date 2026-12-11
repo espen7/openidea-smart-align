@@ -14,13 +14,10 @@
 
 //! Smart Align plugin for OpenIDEA.
 //!
-//! Provides automatic vertical code alignment around assignments (`=`, `+=`,
-//! `-=`, `*=`, `/=`), colons (`:`), commas (`,`), and trailing comments (`//`,
-//! `#`), supporting both cursor-based block auto-detection and explicit text
-//! selections.
-//!
-//! Ported from and inspired by
-//! [`ttyniwa/intellij-smart-align`](https://github.com/ttyniwa/intellij-smart-align).
+//! Provides automatic vertical code alignment around assignments (`=`, `:=`,
+//! `+=`, `-=`, `*=`, `/=`), colons (`:`), fat arrows (`=>`), commas (`,`),
+//! and trailing comments (`//`, `#`, `--`), supporting both cursor-based
+//! scope-aware block detection and explicit text selections.
 
 pub mod aligner;
 
@@ -157,7 +154,6 @@ const template = `
   a = 1
   longer = 2
 `;";
-        // Caret on `  a = 1` inside the template literal, plus a control cursor on `before`.
         host.open_editor(
             "/project/template.ts",
             "typescript",
@@ -192,7 +188,6 @@ const template = `
 `;
 const after = 3;
 const longerAfter = 4;";
-        // Explicit selection starting in the template continuation (`  a = 1`) through ordinary code.
         host.open_editor(
             "/project/template_sel.ts",
             "typescript",
@@ -232,5 +227,67 @@ const template = `
 
         assert_eq!(host.editor_text(), source);
         assert_eq!(host.editor_version(), 1, "no edit emitted inside literal");
+    }
+
+    #[test]
+    fn align_command_handles_kotlin_generics_go_walrus_rust_match_lua_and_cjk() {
+        let host = MockHost::install();
+
+        host.open_editor(
+            "/project/Sample.kt",
+            "kotlin",
+            "private val components: MutableList<HeroComponentData> = mutableListOf()\nprivate val attributesCache: MutableMap<Boolean, Map<Int, Int>> = HashMap(2)",
+            &[(0, 0, 0, 0)],
+        );
+        SmartAlign.run_command("align", &host.invocation(), None).unwrap();
+        assert_eq!(
+            host.editor_text(),
+            "private val components     : MutableList<HeroComponentData>     = mutableListOf()\nprivate val attributesCache: MutableMap<Boolean, Map<Int, Int>> = HashMap(2)"
+        );
+
+        host.open_editor(
+            "/project/main.go",
+            "go",
+            "a := 1\nlongerVar = 2",
+            &[(0, 0, 0, 0)],
+        );
+        SmartAlign.run_command("align", &host.invocation(), None).unwrap();
+        assert_eq!(host.editor_text(), "a         := 1\nlongerVar  = 2");
+
+        host.open_editor(
+            "/project/match.rs",
+            "rust",
+            "Some(x) => handle(x),\nNone => fallback(),",
+            &[(0, 0, 0, 0)],
+        );
+        SmartAlign.run_command("align", &host.invocation(), None).unwrap();
+        assert_eq!(
+            host.editor_text(),
+            "Some(x) => handle(x),\nNone    => fallback(),"
+        );
+
+        host.open_editor(
+            "/project/init.lua",
+            "lua",
+            "local a = 1 -- first\nlocal longer = 200 -- second",
+            &[(0, 0, 0, 0)],
+        );
+        SmartAlign.run_command("align", &host.invocation(), None).unwrap();
+        assert_eq!(
+            host.editor_text(),
+            "local a      = 1   -- first\nlocal longer = 200 -- second"
+        );
+
+        host.open_editor(
+            "/project/cjk.json",
+            "json",
+            "{\n  \"姓名\": \"张三\",\n  \"age\": 18,\n}",
+            &[(1, 0, 1, 0)],
+        );
+        SmartAlign.run_command("align", &host.invocation(), None).unwrap();
+        assert_eq!(
+            host.editor_text(),
+            "{\n  \"姓名\": \"张三\",\n  \"age\" : 18,\n}"
+        );
     }
 }

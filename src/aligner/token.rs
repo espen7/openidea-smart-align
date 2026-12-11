@@ -17,22 +17,24 @@
 /// Classification of lexical tokens recognized within a single source line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TokenType {
-    /// Assignment operators such as `=`, `+=`, `-=`, `*=`, and `/=`.
+    /// Assignment operators such as `=`, `:=`, `+=`, `-=`, `*=`, and `/=`.
     Assign,
+    /// Fat arrow separator (`=>`) used in match arms, arrays, and maps.
+    FatArrow,
     /// Multi-character scope/namespace operators such as `::`.
     Operator,
     /// Arrow tokens such as `->`.
     Arrow,
-    /// Comparison or fat-arrow tokens (`=>`, `=<`, `>=`, `<=`, `==`, `!=`)
-    /// that must not be treated as assignment delimiters.
+    /// Comparison or block-lambda tokens (`=<`, `>=`, `<=`, `==`, `!=`, `=> {`)
+    /// that must not be treated as alignment delimiters.
     Comparator,
     /// Colon separator (`:`).
     Colon,
     /// Comma separator (`,`).
     Comma,
-    /// Quoted string literal (`'...'`, `"..."`, or `` `...` ``).
+    /// Quoted string literal (`'...'`, `"..."`, `` `...` ``, `"""..."""`, `'''...'''`).
     StringLiteral,
-    /// Trailing end-of-line comment (`// ...` or `# ...`).
+    /// Trailing end-of-line comment (`// ...`, `# ...`, or `-- ...`).
     EndOfLineComment,
     /// Inline or unclosed block comment (`/* ... */`).
     BlockComment,

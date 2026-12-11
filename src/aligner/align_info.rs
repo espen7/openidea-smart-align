@@ -53,14 +53,16 @@ pub struct AlignConfig {
 impl AlignConfig {
     /// Creates an [`AlignConfig`] with the default Smart Align spacing rules:
     ///
-    /// - `Assign` (`=`, `+=`, `-=`, `*=`, `/=`): 1 space left, 1 space right, align trailing.
+    /// - `Assign` (`=`, `:=`, `+=`, `-=`, `*=`, `/=`): 1 space left, 1 space right, align trailing.
+    /// - `FatArrow` (`=>`): 1 space left, 1 space right, align trailing.
     /// - `Colon` (`:`): 0 spaces left, 1 space right, do not align trailing (`case foo:`).
     /// - `Comma` (`,`): 0 spaces left, 1 space right, do not align trailing.
-    /// - `EndOfLineComment` (`//`, `#`): 1 space left, 0 spaces right.
+    /// - `EndOfLineComment` (`//`, `#`, `--`): 1 space left, 0 spaces right.
     pub fn default_rules() -> Self {
         Self {
             rules: vec![
                 AlignInfo::new(TokenType::Assign, 1, 1, true),
+                AlignInfo::new(TokenType::FatArrow, 1, 1, true),
                 AlignInfo::new(TokenType::Colon, 0, 1, false),
                 AlignInfo::new(TokenType::Comma, 0, 1, false),
                 AlignInfo::new(TokenType::EndOfLineComment, 1, 0, false),

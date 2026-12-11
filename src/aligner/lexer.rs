@@ -83,6 +83,28 @@ impl TokenMatcher for SimpleMatcher {
     }
 }
 
+/// Matches `=>` as [`TokenType::FatArrow`] unless it opens a block lambda
+/// (`=> {` / `=>{`) or ends the line, in which case it yields
+/// [`TokenType::Comparator`] so JS/TS arrow functions are preserved.
+pub struct FatArrowMatcher;
+
+impl TokenMatcher for FatArrowMatcher {
+    fn match_at(&self, text: &str, start: usize) -> Option<MatchOutcome> {
+        let rest = &text[start..];
+        if !rest.starts_with("=>") {
+            return None;
+        }
+        let after = rest[2..].trim_start();
+        let is_block_or_eol = after.is_empty() || after.starts_with('{');
+        let kind = if is_block_or_eol {
+            TokenType::Comparator
+        } else {
+            TokenType::FatArrow
+        };
+        Some(MatchOutcome::closed(Token::new(kind, "=>")))
+    }
+}
+
 /// Matches a line comment beginning with `prefix` up to the end of the line.
 pub struct EndOfLineCommentMatcher {
     prefix: &'static str,
@@ -103,14 +125,26 @@ impl TokenMatcher for EndOfLineCommentMatcher {
     }
 }
 
-/// Matches `#` end-of-line comments in scripting/config languages without
-/// misclassifying CSS hex colors (`#fff`) or Rust attributes (`#[derive(...)]`).
-pub struct HashCommentMatcher;
+/// Matches line comments (`#` or `--`) only when bounded by whitespace or line
+/// start/end (or repeated `repeat_char`), avoiding false positives on CSS hex
+/// colors (`#fff`), Rust attributes (`#[...]`), decrement operators (`i--` /
+/// `--i`), CSS custom properties (`--var`), or CLI flags (`--flag`).
+pub struct BoundedCommentMatcher {
+    prefix: &'static str,
+    repeat_char: char,
+}
 
-impl TokenMatcher for HashCommentMatcher {
+impl BoundedCommentMatcher {
+    /// Creates a bounded end-of-line comment matcher for `prefix`.
+    pub const fn new(prefix: &'static str, repeat_char: char) -> Self {
+        Self { prefix, repeat_char }
+    }
+}
+
+impl TokenMatcher for BoundedCommentMatcher {
     fn match_at(&self, text: &str, start: usize) -> Option<MatchOutcome> {
         let rest = &text[start..];
-        if !rest.starts_with('#') {
+        if !rest.starts_with(self.prefix) {
             return None;
         }
         let preceded_by_boundary = start == 0
@@ -121,10 +155,8 @@ impl TokenMatcher for HashCommentMatcher {
         if !preceded_by_boundary {
             return None;
         }
-        // Require `#` to be followed by whitespace, EOF, or another `#` so
-        // tokens like `#fff` or `#[attr]` remain normal text.
-        let after_hash = rest[1..].chars().next();
-        let is_comment = after_hash.is_none_or(|c| c.is_whitespace() || c == '#');
+        let after = rest[self.prefix.len()..].chars().next();
+        let is_comment = after.is_none_or(|c| c.is_whitespace() || c == self.repeat_char);
         is_comment.then(|| MatchOutcome::closed(Token::new(TokenType::EndOfLineComment, rest)))
     }
 }
@@ -191,7 +223,13 @@ impl TokenMatcher for StringMatcher {
         if !rest.starts_with(self.quote) {
             return None;
         }
-        scan_delimited_tail(rest, self.quote.len(), self.quote, TokenType::StringLiteral, self.multiline_state)
+        scan_delimited_tail(
+            rest,
+            self.quote.len(),
+            self.quote,
+            TokenType::StringLiteral,
+            self.multiline_state,
+        )
     }
 }
 
@@ -285,13 +323,14 @@ impl Lexer {
     /// Creates a [`Lexer`] configured with the default Smart Align token rules.
     pub fn default_rules() -> Self {
         Self::new(vec![
+            Box::new(SimpleMatcher::new(":=", TokenType::Assign)),
             Box::new(SimpleMatcher::new("+=", TokenType::Assign)),
             Box::new(SimpleMatcher::new("-=", TokenType::Assign)),
             Box::new(SimpleMatcher::new("*=", TokenType::Assign)),
             Box::new(SimpleMatcher::new("/=", TokenType::Assign)),
             Box::new(SimpleMatcher::new("==", TokenType::Comparator)),
             Box::new(SimpleMatcher::new("!=", TokenType::Comparator)),
-            Box::new(SimpleMatcher::new("=>", TokenType::Comparator)),
+            Box::new(FatArrowMatcher),
             Box::new(SimpleMatcher::new("=<", TokenType::Comparator)),
             Box::new(SimpleMatcher::new(">=", TokenType::Comparator)),
             Box::new(SimpleMatcher::new("<=", TokenType::Comparator)),
@@ -312,7 +351,8 @@ impl Lexer {
             Box::new(StringMatcher::single_line("\"")),
             Box::new(StringMatcher::multiline("`", LexState::BacktickString)),
             Box::new(EndOfLineCommentMatcher::new("//")),
-            Box::new(HashCommentMatcher),
+            Box::new(BoundedCommentMatcher::new("#", '#')),
+            Box::new(BoundedCommentMatcher::new("--", '-')),
             Box::new(BlockCommentMatcher::new("/*", "*/")),
         ])
     }
@@ -438,23 +478,57 @@ mod tests {
     }
 
     #[test]
-    fn hash_comment_matcher_avoids_css_hex_and_rust_attrs() {
-        let m = HashCommentMatcher;
+    fn bounded_comment_matchers_avoid_false_positives() {
+        let hash = BoundedCommentMatcher::new("#", '#');
         assert_eq!(
-            m.match_at("# title", 0).map(|o| o.token),
+            hash.match_at("# title", 0).map(|o| o.token),
             Some(Token::new(TokenType::EndOfLineComment, "# title"))
         );
         assert_eq!(
-            m.match_at("a = 1 # note", 6).map(|o| o.token),
+            hash.match_at("a = 1 # note", 6).map(|o| o.token),
             Some(Token::new(TokenType::EndOfLineComment, "# note"))
         );
         assert_eq!(
-            m.match_at("a = 1 ## note", 6).map(|o| o.token),
+            hash.match_at("a = 1 ## note", 6).map(|o| o.token),
             Some(Token::new(TokenType::EndOfLineComment, "## note"))
         );
-        assert_eq!(m.match_at("color: #fff;", 7), None);
-        assert_eq!(m.match_at("#[derive(Debug)]", 0), None);
-        assert_eq!(m.match_at("foo#bar", 3), None);
+        assert_eq!(hash.match_at("color: #fff;", 7), None);
+        assert_eq!(hash.match_at("#[derive(Debug)]", 0), None);
+        assert_eq!(hash.match_at("foo#bar", 3), None);
+
+        let dash = BoundedCommentMatcher::new("--", '-');
+        assert_eq!(
+            dash.match_at("-- sql comment", 0).map(|o| o.token),
+            Some(Token::new(TokenType::EndOfLineComment, "-- sql comment"))
+        );
+        assert_eq!(
+            dash.match_at("local x = 1 -- lua", 12).map(|o| o.token),
+            Some(Token::new(TokenType::EndOfLineComment, "-- lua"))
+        );
+        assert_eq!(
+            dash.match_at("--- doc", 0).map(|o| o.token),
+            Some(Token::new(TokenType::EndOfLineComment, "--- doc"))
+        );
+        assert_eq!(dash.match_at("--primary-color: #fff;", 0), None);
+        assert_eq!(dash.match_at("i--;", 1), None);
+        assert_eq!(dash.match_at("--count;", 0), None);
+    }
+
+    #[test]
+    fn fat_arrow_distinguishes_expressions_from_block_lambdas() {
+        let m = FatArrowMatcher;
+        assert_eq!(
+            m.match_at("'a' => 1,", 4).map(|o| o.token),
+            Some(Token::new(TokenType::FatArrow, "=>"))
+        );
+        assert_eq!(
+            m.match_at("fn => {", 3).map(|o| o.token),
+            Some(Token::new(TokenType::Comparator, "=>"))
+        );
+        assert_eq!(
+            m.match_at("fn =>", 3).map(|o| o.token),
+            Some(Token::new(TokenType::Comparator, "=>"))
+        );
     }
 
     #[test]
@@ -513,12 +587,12 @@ mod tests {
     #[test]
     fn lexer_handles_utf8_characters_safely() {
         let lexer = Lexer::default_rules();
-        let tokens = lexer.tokenize("let 名字 = \"值\" // 注释");
+        let tokens = lexer.tokenize("let 名字 := \"值\" // 注释");
         assert_eq!(
             tokens,
             vec![
                 Token::new(TokenType::Other, "let 名字 "),
-                Token::new(TokenType::Assign, "="),
+                Token::new(TokenType::Assign, ":="),
                 Token::new(TokenType::Other, " "),
                 Token::new(TokenType::StringLiteral, "\"值\""),
                 Token::new(TokenType::Other, " "),
