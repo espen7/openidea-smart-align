@@ -1,0 +1,24 @@
+[package]
+name = "openidea-plugin-espen7-smart-align"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/espen7/openidea-smart-align"
+description = "Smart vertical code alignment plugin for OpenIDEA."
+publish = false
+
+# Standalone: not a member of the IDE workspace (targets wasm32-wasip2).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.59" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

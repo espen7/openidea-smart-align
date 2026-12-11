@@ -1,0 +1,31 @@
+id = "espen7.smart-align"
+name = "Smart Align"
+version = "0.1.0"
+description = "Smart vertical code alignment around assignments, colons, commas, and trailing comments."
+authors = ["espen7"]
+license = "Apache-2.0"
+# Marketplace categories (up to 3): languages, themes, icon-themes, linters,
+# vcs, ai, frameworks, tools, other.
+categories = ["tools", "linters"]
+engines.openidea = "^1.0"
+wasm = "dist/plugin.wasm"
+activation = ["on-command:*"]
+
+[capabilities]
+required = ["editor.read", "editor.write"]
+
+[[contributes.commands]]
+id = "align"
+title = "Smart Align"
+category = "Code"
+when = "editorFocus"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "align"
+when = "editorFocus"
+
+[[contributes.keymaps]]
+command = "align"
+key = "Alt+Shift+Minus"
+mac = "Alt+Shift+Minus"
